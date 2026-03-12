@@ -1,0 +1,237 @@
+# Folder to store results from ATAC-seq hands-on session
+
+# Task 4: EN-TEx ATAC-seq data - downstream analyses
+ 
+# Step 1: Create folder structure inside ATAC-seq
+#We move to the ATAC-seq folder and create subdirectories to store bigBed files and peak analyses, following the same structure as we did in class
+cd ATAC-seq
+mkdir data/bigBed.files
+mkdir analysis
+ 
+# Step 2: Generate ATAC-seq metadata file
+# Download the metadata file for ATAC-seq experiments from the same donor (ENCDO451RUA) and same tissues (stomach and sigmoid colon).
+# The only difference with ChIP-seq is the assay parameter: assay_slims=DNA+accessibility.
+../bin/download.metadata.sh "https://www.encodeproject.org/metadata/?type=Experiment&replicates.library.biosample.donor.uuid=d370683e-81e7-473f-8475-7716d027849b&status=released&assembly=GRCh38&biosample_ontology.term_name=sigmoid+colon&biosample_ontology.term_name=stomach&assay_slims=DNA+accessibility"
+ 
+# Step 3: Retrieve bigBed file IDs for ATAC-seq peaks
+# We parse the metadata to extract IDs of bigBed narrowPeak pseudoreplicated peaks for GRCh38 assembly.
+grep -F "ATAC-seq" metadata.tsv |\
+grep -F "bigBed_narrowPeak" |\
+grep -F "pseudoreplicated_peaks" |\
+grep -F "GRCh38" |\
+awk 'BEGIN{FS=OFS="\t"}{print $1, $11, $23}' |\
+sort -k2,2 -k1,1r |\
+sort -k2,2 -u > analysis/bigBed.peaks.ids.txt
+ 
+# Check that we have two lines (one per tissue)
+cat analysis/bigBed.peaks.ids.txt
+ 
+# Step 4: Download bigBed files
+# We download the bigBed files from ENCODE using the IDs retrieved in the previous step.
+cut -f1 analysis/bigBed.peaks.ids.txt |\
+while read filename; do
+  wget -P data/bigBed.files "https://www.encodeproject.org/files/$filename/@@download/$filename.bigBed"
+done
+ 
+# Step 5: Verify file integrity with md5sum
+# We compare the MD5 hashes from the metadata with those computed on the downloaded files. If the last command prints nothing, all files are correct.
+ 
+../bin/selectRows.sh <(cut -f1 analysis/bigBed.peaks.ids.txt) metadata.tsv | cut -f1,46 > data/bigBed.files/md5sum.txt
+ 
+cat data/bigBed.files/md5sum.txt |\
+while read filename original_md5sum; do
+  md5sum data/bigBed.files/"$filename".bigBed |\
+  awk -v filename="$filename" -v original_md5sum="$original_md5sum" \
+    'BEGIN{FS=" "; OFS="\t"}{print filename, original_md5sum, $1}'
+done > tmp
+mv tmp data/bigBed.files/md5sum.txt
+ 
+# If there is no output, all md5 values match
+awk '$2!=$3' data/bigBed.files/md5sum.txt
+ 
+# Step 6: Convert bigBed to BED
+# bigBedToBed is required to convert files to BED format for use with bedtools.
+mkdir data/bed.files
+ 
+cut -f1 analysis/bigBed.peaks.ids.txt |\
+while read filename; do
+  bigBedToBed data/bigBed.files/"$filename".bigBed data/bed.files/"$filename".bed
+done
+ 
+# Step 7: Create folder for peak analyses
+mkdir analysis/peaks.analysis
+ 
+# Step 8: Intersect ATAC-seq peaks with promoter regions
+# We use bedtools intersect to find peaks overlapping promoter regions (defined as [-2kb, +2kb] around the TSS of protein-coding genes).
+# -u reports each peak from -a only once if it has any overlap with -b. The result is the list of genes with ATAC-seq peaks at their promoter per tissue.
+cut -f-2 analysis/bigBed.peaks.ids.txt |\
+while read filename tissue; do
+  bedtools intersect -a ../ChIP-seq/annotation/gencode.v24.protein.coding.non.redundant.TSS.bed \
+    -b data/bed.files/"$filename".bed -u |\
+  cut -f7 |\
+  sort -u > analysis/peaks.analysis/genes.with.peaks."$tissue".ATAC.txt
+done
+ 
+# Report the number of peaks intersecting promoter regions per tissue
+cut -f-2 analysis/bigBed.peaks.ids.txt |\
+while read filename tissue; do
+  echo "$tissue:"
+  bedtools intersect -a data/bed.files/"$filename".bed \
+    -b ../ChIP-seq/annotation/gencode.v24.protein.coding.non.redundant.TSS.bed -u | wc -l
+done
+
+#Âsigmoid_colon:
+# 47871
+# stomach:
+# 44749
+ 
+# Step 9: Peaks outside gene coordinates
+# We use bedtools intersect with -v to report only peaks that do NOT overlap any part of the gene body (whole gene, not just promoter).
+cut -f-2 analysis/bigBed.peaks.ids.txt |\
+while read filename tissue; do
+  echo "$tissue:"
+  bedtools intersect -a data/bed.files/"$filename".bed \
+    -b ../ChIP-seq/annotation/gencode.v24.protein.coding.gene.body.bed -v | wc -l
+done
+
+# sigmoid_colon:
+# 37035
+# stomach:
+# 34537
+
+# In sigmoid colon, 47,871 ATAC-seq peaks overlap promoter regions and 37,035 fall outside gene coordinates, while in stomach these numbers are 44,749 and 34,537 respectively.
+# In both tissues, a substantial proportion of open chromatin regions lies outside gene bodies, suggesting that a large part of the regulatory landscape captured by ATAC-seq corresponds to distal regulatory elements such as enhancers.
+
+# Save the peaks outside gene coordinates to a file for use in Task 5
+cut -f-2 analysis/bigBed.peaks.ids.txt |\
+while read filename tissue; do
+  bedtools intersect -a data/bed.files/"$filename".bed \
+    -b ../ChIP-seq/annotation/gencode.v24.protein.coding.gene.body.bed -v \
+    > analysis/peaks.analysis/"$tissue".outside.gene.body.bed
+done
+
+# Task 5: Distal regulatory activity
+ 
+# Step 1: Create folder regulatory_elements
+# We create a new folder inside epigenomics_uvic to store all results of this section.
+mkdir ~/epigenomics_uvic/regulatory_elements
+cd ~/epigenomics_uvic/regulatory_elements
+ 
+# Step 2: Retrieve H3K27ac and H3K4me1 peak files and select candidate enhancers
+# Distal regulatory regions are typically flanked by both H3K27ac and H3K4me1. We retrieve the bigBed IDs for these two histone marks from the ChIP-seq metadata,
+# download and convert them to BED format, and then select the ATAC-seq peaks outside gene bodies that overlap both marks. These are our candidate distal regulatory elements.
+cd ~/epigenomics_uvic/ChIP-seq
+ 
+grep -F "H3K27ac" metadata.tsv | grep -F "bigBed_narrowPeak" | grep -F "pseudoreplicated_peaks" | grep -F "GRCh38" |\
+awk 'BEGIN{FS=OFS="\t"}{print $1, $11, $23}' | sort -k2,2 -k1,1r | sort -k2,2 -u > ../regulatory_elements/H3K27ac.peaks.ids.txt
+ 
+grep -F "H3K4me1" metadata.tsv | grep -F "bigBed_narrowPeak" | grep -F "pseudoreplicated_peaks" | grep -F "GRCh38" |\
+awk 'BEGIN{FS=OFS="\t"}{print $1, $11, $23}' | sort -k2,2 -k1,1r | sort -k2,2 -u > ../regulatory_elements/H3K4me1.peaks.ids.txt
+
+# We create the folder structure and download the bigBed files for both marks. 
+cd ~/epigenomics_uvic/regulatory_elements
+mkdir data
+mkdir data/bigBed.files
+mkdir data/bed.files
+ 
+cut -f1 H3K27ac.peaks.ids.txt |\
+while read filename; do
+  wget -P data/bigBed.files "https://www.encodeproject.org/files/$filename/@@download/$filename.bigBed"
+done
+ 
+cut -f1 H3K4me1.peaks.ids.txt |\
+while read filename; do
+  wget -P data/bigBed.files "https://www.encodeproject.org/files/$filename/@@download/$filename.bigBed"
+done
+ 
+# We convert the bigBed files to BED format for use with bedtools.
+cut -f1 H3K27ac.peaks.ids.txt |\
+while read filename; do
+  bigBedToBed data/bigBed.files/"$filename".bigBed data/bed.files/"$filename".bed
+done
+ 
+cut -f1 H3K4me1.peaks.ids.txt |\
+while read filename; do
+  bigBedToBed data/bigBed.files/"$filename".bigBed data/bed.files/"$filename".bed
+done
+
+# We select ATAC-seq peaks outside gene bodies that overlap both H3K27ac and H3K4me1 peaks,
+# using two consecutive bedtools intersect commands. These are our candidate enhancers. 
+for tissue in stomach sigmoid_colon; do
+  bedtools intersect -a ../ATAC-seq/analysis/peaks.analysis/"$tissue".outside.gene.body.bed \
+    -b data/bed.files/$(grep -F "$tissue" H3K27ac.peaks.ids.txt | cut -f1).bed -u |\
+  bedtools intersect -a stdin \
+    -b data/bed.files/$(grep -F "$tissue" H3K4me1.peaks.ids.txt | cut -f1).bed -u \
+    > candidate.enhancers."$tissue".bed
+done
+ 
+# Count candidate enhancers per tissue
+wc -l candidate.enhancers.*.bed
+# 14215 candidate.enhancers.sigmoid_colon.bed
+#  8022 candidate.enhancers.stomach.bed
+ 
+# Step 3: Generate regulatory.elements.starts.tsv
+# We focus on chromosome 1 regulatory elements and extract their name and 5' start coordinate.
+for tissue in stomach sigmoid_colon; do
+  awk 'BEGIN{FS=OFS="\t"}$1=="chr1"{print $4, $2}' candidate.enhancers."$tissue".bed \
+  > regulatory.elements.starts."$tissue".tsv
+done
+ 
+# Check the output
+wc -l regulatory.elements.starts.*.tsv
+# 1521 regulatory.elements.starts.sigmoid_colon.tsv
+#  987 regulatory.elements.starts.stomach.tsv
+ 
+# Step 4: Generate gene.starts.tsv
+# We focus on protein-coding genes on chromosome 1 and extract their name and transcription start site.
+# For genes on the + strand the start is $2; for genes on the - strand the start is $3 (the 3' end of the annotation).
+awk 'BEGIN{FS=OFS="\t"}$1=="chr1"{if ($6=="+"){start=$2} else {start=$3}; print $4, start}' \
+  ../ChIP-seq/annotation/gencode.v24.protein.coding.gene.body.bed > gene.starts.tsv
+ 
+# Check the output
+wc -l gene.starts.tsv
+# 2047 gene.starts.tsv
+ 
+# Step 5: Run get.distance.py
+# We verify the script works correctly with the test case provided.
+python ../bin/get.distance.py --input gene.starts.tsv --start 980000
+# Expected output and output we get:
+# ENSG00000187642.9	982093	2093
+ 
+# Step 6: Compute distances for all regulatory elements
+# For each regulatory element in each tissue, we retrieve the closest gene and its distance
+# using the python script. Results are stored in a TSV file per tissue.
+for tissue in stomach sigmoid_colon; do
+  cat regulatory.elements.starts."$tissue".tsv | while read element start; do
+    python ../bin/get.distance.py --input gene.starts.tsv --start "$start"
+  done > regulatoryElements.genes.distances."$tissue".tsv
+done
+ 
+# Check the output
+wc -l regulatoryElements.genes.distances.*.tsv
+# 1521 regulatoryElements.genes.distances.sigmoid_colon.tsv
+#  987 regulatoryElements.genes.distances.stomach.tsv
+ 
+# Step 7: Compute mean and median distances in R
+# We open R and compute summary statistics on the distances between regulatory elements and their closest gene.
+R
+ 
+for (tissue in c("stomach", "sigmoid_colon")) {
+  data <- read.table(paste0("regulatoryElements.genes.distances.", tissue, ".tsv"), header=FALSE)
+  cat(tissue, "\n")
+  cat("mean:", mean(data$V3), "\n")
+  cat("median:", median(data$V3), "\n\n")
+}
+ 
+# stomach
+# mean: 45227.05
+# median: 27735
+ 
+# sigmoid_colon
+# mean: 73026.44
+# median: 35768
+
+#A total of 14,215 and 8,022 candidate distal regulatory elements were identified in sigmoid colon and stomach
+# respectively, defined as open chromatin regions outside gene bodies that are flanked by both H3K27ac and H3K4me1.
+# The higher number of candidate enhancers in sigmoid colon is consistent with the larger number of ATAC-seq peaks
+# observed in that tissue throughout the analysis.
